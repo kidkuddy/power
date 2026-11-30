@@ -39,9 +39,27 @@ func (a *adapter) serve(ctx context.Context, poll time.Duration) error {
 	} else {
 		log.Printf("power: auth.test: %v (channel mentions will not be recognised)", err)
 	}
-	sm := socketmode.New(a.api)
-	errc := make(chan error, 1)
-	go func() { errc <- sm.RunContext(ctx) }()
+	// One Socket Mode connection per connect(); a dead or hopeless one is replaced in this process.
+	// ponytail: no launchd round-trip; on 29 Nov launchd stopped respawning after an exit and POWER
+	// stayed silent for 14 h.
+	connect := func() (*socketmode.Client, context.CancelFunc, chan error) {
+		cctx, cancel := context.WithCancel(ctx)
+		c := socketmode.New(a.api)
+		ec := make(chan error, 1)
+		go func() { ec <- c.RunContext(cctx) }()
+		return c, cancel, ec
+	}
+	sm, stop, errc := connect()
+	defer func() { stop() }()
+	reconnect := func(why string) {
+		log.Printf("power: %s; reconnecting", why)
+		stop()
+		select {
+		case <-ctx.Done():
+		case <-time.After(reconnectPause):
+		}
+		sm, stop, errc = connect()
+	}
 	log.Printf("power: serving; state %s, from event %d", a.statePath(), a.st.Since)
 	t := time.NewTicker(poll)
 	defer t.Stop()
@@ -51,7 +69,10 @@ func (a *adapter) serve(ctx context.Context, poll time.Duration) error {
 	for {
 		select {
 		case err := <-errc:
-			return fmt.Errorf("socket mode: %w", err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			reconnect(fmt.Sprintf("socket mode stopped: %v", err))
 		case <-wake:
 			a.logErr(a.events(ctx))
 		case <-t.C:
@@ -69,10 +90,10 @@ func (a *adapter) serve(ctx context.Context, poll time.Duration) error {
 			case socketmode.EventTypeConnectionError:
 				if c, ok := evt.Data.(*slack.ConnectionErrorEvent); ok {
 					log.Printf("power: Slack connection error (attempt %d, retry in %v): %v", c.Attempt, c.Backoff, c.ErrorObj)
-					// slack-go's backoff has no cap (7h by attempt 19): past a minute, exit and let launchd
-					// (KeepAlive) start a fresh connection instead of missing the owner's DMs for hours.
+					// slack-go's backoff has no cap (7h by attempt 19): past a minute, start a fresh
+					// connection here instead of missing DMs for hours.
 					if c.Backoff > maxReconnectWait {
-						return fmt.Errorf("socket mode: retry in %v is too long, restarting", c.Backoff)
+						reconnect(fmt.Sprintf("Slack retry in %v is too long", c.Backoff))
 					}
 				}
 			case socketmode.EventTypeDisconnect:
@@ -225,6 +246,9 @@ func followed(typ string) bool {
 }
 
 const maxReconnectWait = time.Minute
+
+// reconnectPause spaces fresh connections while the network is down (one try per pause).
+const reconnectPause = 30 * time.Second
 
 // ponytail: a milestone older than this is history being replayed (the adapter
 // was down, or upgraded from a contract-only cursor) and is not posted.
