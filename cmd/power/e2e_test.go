@@ -35,15 +35,41 @@ const nodePair = "川下口山もュ本みグを上フうがゅリはマォヺ�
 func TestE2EPair(t *testing.T) {
 	owner, bot := mustPriv(t, nodeOwnerPriv), mustPriv(t, nodeBotPriv)
 	b, _ := e2eDecode(nodePair)
-	if pt, fromOwner, at, err := e2ePairOpen(b, bot, owner.PublicKey()); err != nil || !fromOwner || pt != "pair from node: やあ 🔒" || at.Unix() != 1791892000 {
+	if pt, fromOwner, at, err := e2ePairOpen(b, bot, owner.PublicKey(), nil); err != nil || !fromOwner || pt != "pair from node: やあ 🔒" || at.Unix() != 1791892000 {
 		t.Fatalf("node pair: %q %v %v %v", pt, fromOwner, at, err)
 	}
 	b[0] = pairPeer // Slack flips the direction: it does not open
-	if _, _, _, err := e2ePairOpen(b, bot, owner.PublicKey()); err == nil {
+	if _, _, _, err := e2ePairOpen(b, bot, owner.PublicKey(), nil); err == nil {
 		t.Fatal("direction flip accepted")
 	}
 	if os.Getenv("E2E_PRINT") != "" { // E2E_PRINT=1 go test -run TestE2EPair -v: a vector for crypto.mjs to open
-		ct, _ := e2ePairSeal("pair from go: やあ", bot, owner.PublicKey(), time.Unix(1791892000, 0))
+		ct, _ := e2ePairSeal("pair from go: やあ", bot, owner.PublicKey(), nil, time.Unix(1791892000, 0))
+		t.Log(ct)
+	}
+}
+
+// nodePQ is crypto.mjs's sealPair("pq from node: やあ 🔒", owner, bot, true, 1791892000, testPSK)
+const nodePQ = "早ヲェ気王ひ字ヅほプクわ天ゐにぅ女ゴ大ピっ学ポウ貝金名一四山べ正ビヮ一石タシ四糸ヘょふ川ヹたさ校は音ピ足とベなゃェテ石なぐゆソへデ川バ赤ャう本十ろフュメ森バ"
+
+var testPSK = func() []byte { // bytes 0..31, as crypto.mjs's self-check
+	b := make([]byte, 32)
+	for i := range b {
+		b[i] = byte(i)
+	}
+	return b
+}()
+
+func TestE2EPQVector(t *testing.T) {
+	owner, bot := mustPriv(t, nodeOwnerPriv), mustPriv(t, nodeBotPriv)
+	b, _ := e2eDecode(nodePQ)
+	if pt, fromOwner, at, err := e2ePairOpen(b, bot, owner.PublicKey(), testPSK); err != nil || !fromOwner || pt != "pq from node: やあ 🔒" || at.Unix() != 1791892000 {
+		t.Fatalf("node pq: %q %v %v %v", pt, fromOwner, at, err)
+	}
+	if _, _, _, err := e2ePairOpen(b, bot, owner.PublicKey(), nil); err == nil {
+		t.Fatal("pq opened without a psk")
+	}
+	if os.Getenv("E2E_PRINT") != "" { // a vector for crypto.mjs to open
+		ct, _ := e2ePairSeal("pq from go: やあ", bot, owner.PublicKey(), testPSK, time.Unix(1791892000, 0))
 		t.Log(ct)
 	}
 }
@@ -72,7 +98,7 @@ func ownerPair(t *testing.T, text string, owner *ecdh.PrivateKey, bot *ecdh.Publ
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
 	head := concat([]byte{pairOwner}, nonce)
-	k, err := pairKey(owner, bot, pairOwner, nonce, owner.PublicKey().Bytes(), bot.Bytes())
+	k, err := pairKey(owner, bot, pairOwner, nonce, owner.PublicKey().Bytes(), bot.Bytes(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +182,7 @@ func TestE2EThread(t *testing.T) {
 	if a.e2e, err = loadSealer(a.dir); err != nil || a.e2e == nil {
 		t.Fatalf("sealer: %v %v", a.e2e, err)
 	}
+	a.e2e.psk = nil // an e2e.json from before the psk: the e2e3/e2e4 forms
 	botPub := a.e2e.me.PublicKey()
 	in, _ := e2eSeal("deploy the <secret> thing", ownerKey, ownerKey.PublicKey(), botPub)
 
@@ -196,7 +223,7 @@ func TestE2EThread(t *testing.T) {
 	a.post(ctx, entry{ThreadTS: "600.1", Text: "pair reply"}, nil)
 	p = s.of("chat.postMessage")
 	pb, _ := e2eDecode(p[len(p)-1].Get("text"))
-	if pt, fromOwner, _, err := e2ePairOpen(pb, a.e2e.me, ownerKey.PublicKey()); err != nil || fromOwner || pt != "pair reply" || len(pb) != 1+16+4+len("pair reply")+16 {
+	if pt, fromOwner, _, err := e2ePairOpen(pb, a.e2e.me, ownerKey.PublicKey(), a.e2e.psk); err != nil || fromOwner || pt != "pair reply" || len(pb) != 1+16+4+len("pair reply")+16 {
 		t.Fatalf("pair reply: %q %v %v len %d", pt, fromOwner, err, len(pb))
 	}
 	if err := a.onMessage(ctx, reply(owner, "600.1", "4000.1", ownerPair(t, "deploy again", ownerKey, botPub, time.Unix(600, 0)))); err != nil {
@@ -204,7 +231,7 @@ func TestE2EThread(t *testing.T) {
 	}
 	p = s.of("chat.postMessage")
 	nb, _ := e2eDecode(p[len(p)-1].Get("text")) // the notice is sealed too: the thread is
-	if notice, _, _, _ := e2ePairOpen(nb, a.e2e.me, ownerKey.PublicKey()); len(k.started) != 2 || !strings.Contains(notice, "could not decrypt") {
+	if notice, _, _, _ := e2ePairOpen(nb, a.e2e.me, ownerKey.PublicKey(), a.e2e.psk); len(k.started) != 2 || !strings.Contains(notice, "could not decrypt") {
 		t.Fatalf("replayed pair message accepted: started %d last %v", len(k.started), p[len(p)-1])
 	}
 	// an old e2e3 message (no sealed time) reposted into the pair thread, or as a new conversation: refused
@@ -292,7 +319,7 @@ func TestE2EThread(t *testing.T) {
 		t.Fatalf("--seal: %v %v %v sealed root %v plain thread %v", err, cerr, p[n-2:], a.isSealed(sroot), a.isSealed("400.1"))
 	}
 	nb2, _ := e2eDecode(p[len(p)-1].Get("text"))
-	if pt, _, _, err := e2ePairOpen(nb2, a.e2e.me, ownerKey.PublicKey()); err != nil || pt != "one sealed note" {
+	if pt, _, _, err := e2ePairOpen(nb2, a.e2e.me, ownerKey.PublicKey(), a.e2e.psk); err != nil || pt != "one sealed note" {
 		t.Fatalf("owner reads %q %v", pt, err)
 	}
 
@@ -445,6 +472,7 @@ func TestCardBudget(t *testing.T) {
 	if a.e2e, err = loadSealer(a.dir); err != nil {
 		t.Fatal(err)
 	}
+	a.e2e.psk = nil // an e2e.json from before the psk: the e2e3/e2e4 forms
 	report := strings.Repeat("a whole report ", 40)
 	for i, form := range []string{"plain", "pair", "kana", ""} {
 		thread := fmt.Sprintf("50%d.1", i)
@@ -497,6 +525,7 @@ func TestE2ESealKekkai(t *testing.T) {
 	if a.e2e, err = loadSealer(a.dir); err != nil || !a.e2e.kekkai["life"] {
 		t.Fatalf("sealer: %v %v", a.e2e, err)
 	}
+	a.e2e.psk = nil // an e2e.json from before the psk: the e2e3/e2e4 forms
 	k.mu.Lock()
 	k.runs["rlife"] = map[string]any{"id": "rlife", "workflow": "daily", "kekkai": "life", "vars": map[string]any{}}
 	k.runs["rwork"] = map[string]any{"id": "rwork", "workflow": "morning", "kekkai": "work", "vars": map[string]any{}}
@@ -519,7 +548,7 @@ func TestE2ESealKekkai(t *testing.T) {
 	a.run = ""
 	p := s.of("chat.postMessage")
 	pb, _ := e2eDecode(p[len(p)-1].Get("text"))
-	if pt, _, _, oerr := e2ePairOpen(pb, a.e2e.me, ownerKey.PublicKey()); err != nil || oerr != nil || pt != "☀️ daily: the secret plan" || !a.isSealed(root) || a.sealedForm(root) != "pair" {
+	if pt, _, _, oerr := e2ePairOpen(pb, a.e2e.me, ownerKey.PublicKey(), a.e2e.psk); err != nil || oerr != nil || pt != "☀️ daily: the secret plan" || !a.isSealed(root) || a.sealedForm(root) != "pair" {
 		t.Fatalf("root %v: %q %v %v sealed %v", err, pt, oerr, p[len(p)-1], a.isSealed(root))
 	}
 
@@ -561,7 +590,7 @@ func TestE2ESealKekkai(t *testing.T) {
 	for _, m := range s.of("chat.postMessage")[n0:] {
 		got := m.Get("text")
 		b, _ := e2eDecode(got)
-		pt, _, _, err := e2ePairOpen(b, a.e2e.me, ownerKey.PublicKey())
+		pt, _, _, err := e2ePairOpen(b, a.e2e.me, ownerKey.PublicKey(), a.e2e.psk)
 		if err != nil || utf8.RuneCountInString(got) > 4000 || m.Get("thread_ts") != root {
 			t.Fatalf("part: %v, %d runes, thread %q", err, utf8.RuneCountInString(got), m.Get("thread_ts"))
 		}
@@ -602,6 +631,7 @@ func TestRouteOtherKekkai(t *testing.T) {
 	if a.e2e, err = loadSealer(a.dir); err != nil {
 		t.Fatal(err)
 	}
+	a.e2e.psk = nil // an e2e.json from before the psk: the e2e3/e2e4 forms
 	a.e2e.kekkai = map[string]bool{"life": true}
 	a.markSealed("800.1", "pair")
 	a.markSealed("900.1", "pair")
@@ -647,6 +677,7 @@ func TestReopenEndedThread(t *testing.T) {
 	if a.e2e, err = loadSealer(a.dir); err != nil {
 		t.Fatal(err)
 	}
+	a.e2e.psk = nil // an e2e.json from before the psk: the e2e3/e2e4 forms
 	a.e2e.kekkai = map[string]bool{"life": true, "scout": true}
 	k.mu.Lock()
 	k.runs["r1"] = map[string]any{"id": "r1", "workflow": "checkin", "kekkai": "life", "status": "done",
@@ -676,5 +707,63 @@ func TestReopenEndedThread(t *testing.T) {
 	}
 	if len(k.started) != 1 || len(a.st.Queue["900.1"]) != 0 || len(s.of("chat.postMessage")) != n+1 {
 		t.Fatalf("scout: started %v queue %v posts %d→%d", k.started, a.st.Queue, n, len(s.of("chat.postMessage")))
+	}
+}
+
+// TestE2EPQ: with a psk POWER speaks only the pq form, and refuses the older ones from the owner.
+func TestE2EPQ(t *testing.T) {
+	ctx := context.Background()
+	k, s, start := setup(t)
+	a := start()
+	ownerKey, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	if _, err := e2eSetup(a.dir, base64.StdEncoding.EncodeToString(ownerKey.PublicKey().Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if a.e2e, err = loadSealer(a.dir); err != nil || len(a.e2e.psk) != 32 {
+		t.Fatalf("setup makes a psk: %v %v", a.e2e, err)
+	}
+	psk, bot := a.e2e.psk, a.e2e.me.PublicKey()
+	ownerSeal := func(b0 byte, text string, psk []byte) string {
+		nonce := make([]byte, 16)
+		rand.Read(nonce)
+		head := concat([]byte{b0}, nonce)
+		key, err := pairKey(ownerKey, bot, b0, nonce, ownerKey.PublicKey().Bytes(), bot.Bytes(), psk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, _ := pairGCM(key)
+		ts := make([]byte, 4)
+		binary.BigEndian.PutUint32(ts, uint32(time.Now().Unix()))
+		return toKana(concat(g.Seal(head, make([]byte, 12), concat(ts, []byte(text)), head), make([]byte, 16)))
+	}
+
+	// the owner opens a new sealed thread in pq: the chat gets the plaintext, the reply is pq
+	if err := a.onMessage(ctx, reply(owner, "", "700.1", ownerSeal(pqOwner, "pq hello", psk))); err != nil {
+		t.Fatal(err)
+	}
+	if len(k.started) != 1 || k.started[0]["inputs"].(map[string]any)["text"] != "pq hello" || a.sealedForm("700.1") != "pq" {
+		t.Fatalf("started %v form %q", k.started, a.sealedForm("700.1"))
+	}
+	if _, _, err := a.post(ctx, entry{Kind: "followup", ThreadTS: "700.1", Text: "pq reply"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p := s.of("chat.postMessage")
+	b, _ := e2eDecode(p[len(p)-1].Get("text"))
+	if pt, _, _, err := e2ePairOpen(b, a.e2e.me, ownerKey.PublicKey(), psk); err != nil || b[0] != pqPeer || pt != "pq reply" {
+		t.Fatalf("reply not pq: %x %q %v", b[0], pt, err)
+	}
+	if _, _, _, err := e2ePairOpen(b, a.e2e.me, ownerKey.PublicKey(), make([]byte, 32)); err == nil {
+		t.Fatal("pq opened without the right psk: X25519 alone must not be enough")
+	}
+
+	// an e2e4 pair or e2e3 message from the owner's key is refused: anyone who breaks X25519 could write it
+	for _, old := range []string{ownerSeal(pairOwner, "old pair", nil), func() string { c, _ := e2eSeal("old e2e3", ownerKey, ownerKey.PublicKey(), bot); return c }()} {
+		if err := a.onMessage(ctx, reply(owner, "700.1", "700.2", old)); err != nil {
+			t.Fatal(err)
+		}
+		if len(k.started) != 1 {
+			t.Fatalf("old form accepted: %v", k.started)
+		}
 	}
 }
