@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -113,6 +114,14 @@ func main() {
 		}
 		return
 	case "e2e":
+		if fs.Arg(0) == "psk" { // for the owner's Keychain: power e2e psk | security add-generic-password -s slack-e2e -a psk -w
+			k, err := loadSealer(dir)
+			if err != nil || k == nil || k.psk == nil {
+				log.Fatalf("power e2e psk: none yet (run power e2e <owner key>): %v", err)
+			}
+			fmt.Println(base64.StdEncoding.EncodeToString(k.psk))
+			return
+		}
 		pub, err := e2eSetup(dir, fs.Arg(0))
 		if err != nil {
 			log.Fatalf("power e2e: %v", err)

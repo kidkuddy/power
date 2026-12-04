@@ -91,6 +91,12 @@ everything she posts or redraws there goes to Slack as ciphertext only. Keys liv
 `$KAMI_HOME/adapters/e2e.json` (0600); without that file nothing is sealed. Set it up with
 `power e2e <the key sshhh prints>`, then give sshhh POWER's key (`E2E_PEERS`).
 
+`power e2e` also makes a psk (32 random bytes) in `e2e.json`. Copy it into the owner's Keychain for sshhh,
+`power e2e psk | xargs -I{} security add-generic-password -s slack-e2e -a psk -w {}`, and restart sshhh. With
+a psk, POWER seals every post in the **pq** form, the pair form keyed with `HKDF(X25519 || psk)`, and accepts only pq
+from the owner. The psk never goes to Slack, so breaking X25519 (a quantum computer on Slack's stored copies)
+opens nothing. An `e2e.json` without a psk keeps the older e2e3/e2e4 forms, which are not quantum-safe.
+
 A kekkai listed under `"seal_kekkai"` in `e2e.json` (e.g. `["life"]`) only ever posts sealed: a run
 there that has no thread yet (a cron check-in) opens a new sealed thread, and a post that cannot be
 sealed (another channel, a plaintext thread) is refused instead of sent. Replies in a thread owned by

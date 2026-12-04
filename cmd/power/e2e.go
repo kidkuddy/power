@@ -41,12 +41,16 @@ type e2eKeys struct {
 	// SealKekkai: kekkais whose runs only ever post sealed: a run with no thread yet opens a
 	// sealed one, and a post that cannot be sealed is refused instead of sent in plaintext.
 	SealKekkai []string `json:"seal_kekkai,omitempty"`
+	// PSK: base64 32 random bytes, also in the owner's Keychain (sshhh), never on Slack. Mixed into
+	// every pq pair key, so Slack's copies stay sealed against an attacker who can break X25519.
+	PSK string `json:"psk,omitempty"`
 }
 
 type sealer struct {
 	me     *ecdh.PrivateKey
 	owner  *ecdh.PublicKey
 	kekkai map[string]bool // e2eKeys.SealKekkai
+	psk    []byte          // e2eKeys.PSK; set: POWER seals and opens only the pq form
 }
 
 func e2ePath(dir string) string { return filepath.Join(dir, "e2e.json") }
@@ -79,7 +83,22 @@ func loadSealer(dir string) (*sealer, error) {
 	for _, k := range k.SealKekkai {
 		kek[k] = true
 	}
-	return &sealer{me, owner, kek}, nil
+	psk, err := decodePSK(k.PSK)
+	if err != nil {
+		return nil, fmt.Errorf("%s psk: %v", e2ePath(dir), err)
+	}
+	return &sealer{me, owner, kek, psk}, nil
+}
+
+func decodePSK(s string) ([]byte, error) {
+	if s == "" {
+		return nil, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err == nil && len(b) != 32 {
+		err = errors.New("not 32 bytes")
+	}
+	return b, err
 }
 
 // e2eSetup makes POWER's key on first use, records the owner's key when given,
@@ -99,6 +118,11 @@ func e2eSetup(dir, ownerPub string) (string, error) {
 			return "", err
 		}
 		k.Key = base64.StdEncoding.EncodeToString(p.Bytes())
+	}
+	if k.PSK == "" {
+		psk := make([]byte, 32)
+		rand.Read(psk)
+		k.PSK = base64.StdEncoding.EncodeToString(psk)
 	}
 	if ownerPub != "" {
 		if _, err := decodePub(ownerPub); err != nil {
@@ -175,7 +199,7 @@ const e2eOver = 32 + 32 + 1 + 2*(12+32+sha256.Size+16) + 12 + 16
 func sealedMax(form string) int {
 	const update, block = 1332 * 3, 3000
 	switch form {
-	case "pair":
+	case "pair", "pq":
 		return update/3 - e2eMin
 	case "kana":
 		return update/3 - e2eOver
@@ -290,18 +314,33 @@ func e2eSeal(text string, sender *ecdh.PrivateKey, recipients ...*ecdh.PublicKey
 // b0 | nonce(16) | AES-256-GCM_K(time(4) | text, iv 0, AAD b0|nonce) | tag [| self(16)], b0 0xE1 from the
 // owner (who appends a self tag only the owner can check), 0xE2 from POWER. K = HKDF(X25519(owner, POWER),
 // salt nonce, info "e2e4 pair"|b0|ownerPub|powerPub). POWER is always the peer side here.
+//
+// pq (e2e5): the same bytes with b0 0xE3 / 0xE4 and K = HKDF(X25519(owner, POWER) || psk, salt nonce,
+// info "e2e5 pair"|b0|ownerPub|powerPub). psk never travels over Slack, so breaking X25519 (a quantum
+// computer) does not open it: AES-256 and HKDF-SHA256 are what is left, and both hold.
 
 const (
 	pairOwner = 0xe1
 	pairPeer  = 0xe2
+	pqOwner   = 0xe3
+	pqPeer    = 0xe4
 )
 
-func pairKey(me *ecdh.PrivateKey, other *ecdh.PublicKey, b0 byte, nonce, ownerRaw, peerRaw []byte) ([]byte, error) {
+func isPairByte(b byte) bool { return b >= pairOwner && b <= pqPeer }
+
+func pairKey(me *ecdh.PrivateKey, other *ecdh.PublicKey, b0 byte, nonce, ownerRaw, peerRaw, psk []byte) ([]byte, error) {
 	sh, err := me.ECDH(other)
 	if err != nil {
 		return nil, err
 	}
-	return hkdf.Key(sha256.New, sh, nonce, string(concat([]byte("e2e4 pair"), []byte{b0}, ownerRaw, peerRaw)), 32)
+	info := "e2e4 pair"
+	if b0 == pqOwner || b0 == pqPeer {
+		if len(psk) != 32 {
+			return nil, errors.New("e2e5: no psk")
+		}
+		sh, info = concat(sh, psk), "e2e5 pair"
+	}
+	return hkdf.Key(sha256.New, sh, nonce, string(concat([]byte(info), []byte{b0}, ownerRaw, peerRaw)), 32)
 }
 
 func pairGCM(key []byte) (cipher.AEAD, error) {
@@ -312,12 +351,16 @@ func pairGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 
-// e2ePairSeal is POWER's text to the owner, in kana.
-func e2ePairSeal(text string, me *ecdh.PrivateKey, owner *ecdh.PublicKey, now time.Time) (string, error) {
+// e2ePairSeal is POWER's text to the owner, in kana: the pq form with a psk, else e2e4.
+func e2ePairSeal(text string, me *ecdh.PrivateKey, owner *ecdh.PublicKey, psk []byte, now time.Time) (string, error) {
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
-	head := concat([]byte{pairPeer}, nonce)
-	k, err := pairKey(me, owner, pairPeer, nonce, owner.Bytes(), me.PublicKey().Bytes())
+	b0 := byte(pairPeer)
+	if psk != nil {
+		b0 = pqPeer
+	}
+	head := concat([]byte{b0}, nonce)
+	k, err := pairKey(me, owner, b0, nonce, owner.Bytes(), me.PublicKey().Bytes(), psk)
 	if err != nil {
 		return "", err
 	}
@@ -332,8 +375,8 @@ func e2ePairSeal(text string, me *ecdh.PrivateKey, owner *ecdh.PublicKey, now ti
 
 // e2ePairOpen opens a pair message to or from the owner. The owner's self tag is
 // not POWER's to check: it only lets the owner's Mac tell its own messages apart.
-func e2ePairOpen(b []byte, me *ecdh.PrivateKey, owner *ecdh.PublicKey) (text string, fromOwner bool, at time.Time, err error) {
-	fromOwner = b[0] == pairOwner
+func e2ePairOpen(b []byte, me *ecdh.PrivateKey, owner *ecdh.PublicKey, psk []byte) (text string, fromOwner bool, at time.Time, err error) {
+	fromOwner = b[0] == pairOwner || b[0] == pqOwner
 	end := len(b)
 	if fromOwner {
 		end -= 16
@@ -341,7 +384,7 @@ func e2ePairOpen(b []byte, me *ecdh.PrivateKey, owner *ecdh.PublicKey) (text str
 	if end < e2eMin {
 		return "", false, at, errors.New("e2e4: short")
 	}
-	k, err := pairKey(me, owner, b[0], b[1:17], owner.Bytes(), me.PublicKey().Bytes())
+	k, err := pairKey(me, owner, b[0], b[1:17], owner.Bytes(), me.PublicKey().Bytes(), psk)
 	if err != nil {
 		return "", false, at, err
 	}
@@ -499,11 +542,19 @@ func (a *adapter) unsealForm(text, who string) (plain, form string, sealedAt tim
 	form = "kana"
 	if strings.HasPrefix(strings.TrimSpace(text), e2ePrefix) {
 		form = ""
-	} else if b[0] == pairOwner || b[0] == pairPeer {
-		if pt, fromOwner, at, err := e2ePairOpen(b, a.e2e.me, a.e2e.owner); err == nil {
-			return pt, "pair", at, fromOwner == (who == "owner")
+	} else if isPairByte(b[0]) {
+		if pt, fromOwner, at, err := e2ePairOpen(b, a.e2e.me, a.e2e.owner, a.e2e.psk); err == nil {
+			form = "pair"
+			if b[0] == pqOwner || b[0] == pqPeer {
+				form = "pq"
+			}
+			// with a psk only pq counts: an older form could have been written by whoever breaks X25519
+			return pt, form, at, fromOwner == (who == "owner") && (a.e2e.psk == nil || form == "pq")
 		}
 		// else an e2e3 header whose first byte looks like a pair one: tried below
+	}
+	if a.e2e.psk != nil {
+		return text, form, time.Time{}, false
 	}
 	from := a.e2e.me.PublicKey()
 	if who == "owner" {
@@ -565,7 +616,9 @@ func (a *adapter) sealOut(ctx context.Context, channel, thread, run, text string
 		return text, blocks, false, nil // the key is the owner DM's thread ts; another channel's thread is not sealed
 	}
 	form := "pair"
-	if !fresh && !single {
+	if a.e2e.psk != nil {
+		form = "pq" // every thread, whatever form it started in: nothing new leaves without the psk
+	} else if !fresh && !single {
 		form = a.sealedForm(key)
 	}
 	seal := func(s string) (string, error) {
@@ -573,8 +626,8 @@ func (a *adapter) sealOut(ctx context.Context, channel, thread, run, text string
 			return s, nil
 		}
 		// always sealed, even text that looks like e2e3 already: plaintext starting "e2e3:" must not pass
-		if form == "pair" {
-			return e2ePairSeal(s, a.e2e.me, a.e2e.owner, time.Now())
+		if form == "pair" || form == "pq" {
+			return e2ePairSeal(s, a.e2e.me, a.e2e.owner, a.e2e.psk, time.Now())
 		}
 		ct, err := e2eSeal(s, a.e2e.me, a.e2e.owner, a.e2e.me.PublicKey())
 		if err == nil && form == "" {
@@ -661,6 +714,9 @@ func (a *adapter) sealOut(ctx context.Context, channel, thread, run, text string
 // newRootForm is the form a sealed new root (sealOut's newRoot) is marked with: its run's thread's,
 // or pair when the run has no sealed thread yet (a sealed kekkai's first post).
 func (a *adapter) newRootForm(thread, run string) string {
+	if a.e2e != nil && a.e2e.psk != nil {
+		return "pq"
+	}
 	if run == "" {
 		run = a.run
 	}
