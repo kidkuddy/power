@@ -483,10 +483,10 @@ func (a *adapter) upload(ctx context.Context, channel, thread, path string) erro
 		}
 	}
 	e := entry{Dir: "out", Kind: "picture", Channel: channel, ThreadTS: thread, Text: path}
-	switch strings.ToLower(filepath.Ext(path)) { // pictures only: never a way to post an arbitrary file
-	case ".gif", ".png", ".jpg", ".jpeg", ".webp":
+	switch strings.ToLower(filepath.Ext(path)) { // pictures and PDFs only: never a way to post an arbitrary file
+	case ".gif", ".png", ".jpg", ".jpeg", ".webp", ".pdf":
 	default:
-		err = fmt.Errorf("%s: only images (gif, png, jpg, webp) can be uploaded", path)
+		err = fmt.Errorf("%s: only images (gif, png, jpg, webp) and PDFs can be uploaded", path)
 	}
 	if err == nil {
 		var fi os.FileInfo

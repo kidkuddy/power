@@ -627,8 +627,8 @@ func (a *adapter) onAction(ctx context.Context, cb slack.InteractionCallback) er
 	return nil
 }
 
-// keepImages saves the images attached to an owner's message under <data>/files, so the chat
-// can look at them and forward them, and returns their paths as lines for the text.
+// keepImages saves the images and PDFs attached to an owner's message under <data>/files, so the
+// chat can look at them and forward them, and returns their paths as lines for the text.
 func (a *adapter) keepImages(ctx context.Context, m *slackevents.MessageEvent) string {
 	if m.Message == nil {
 		return ""
@@ -636,8 +636,11 @@ func (a *adapter) keepImages(ctx context.Context, m *slackevents.MessageEvent) s
 	var lines strings.Builder
 	for _, f := range m.Message.Files {
 		ext := strings.ToLower(filepath.Ext(f.Name))
+		kind := "image"
 		switch ext {
 		case ".gif", ".png", ".jpg", ".jpeg", ".webp":
+		case ".pdf":
+			kind = "file"
 		default:
 			continue
 		}
@@ -657,10 +660,10 @@ func (a *adapter) keepImages(ctx context.Context, m *slackevents.MessageEvent) s
 		out.Close()
 		if err != nil {
 			os.Remove(path)
-			a.record(entry{Dir: "in", Kind: "error", Channel: m.Channel, TS: m.TimeStamp, Error: "image download: " + err.Error()})
+			a.record(entry{Dir: "in", Kind: "error", Channel: m.Channel, TS: m.TimeStamp, Error: kind + " download: " + err.Error()})
 			continue
 		}
-		fmt.Fprintf(&lines, "\n[image attached: %s]", path)
+		fmt.Fprintf(&lines, "\n[%s attached: %s]", kind, path)
 	}
 	return lines.String()
 }

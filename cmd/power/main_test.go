@@ -1191,7 +1191,7 @@ func TestCoworkers(t *testing.T) {
 	}
 }
 
-// An owner's DM with an image reaches the chat with the saved image's path; upload sends to a person's DM.
+// An owner's DM with an image or PDF reaches the chat with the saved file's path; upload sends to a person's DM.
 func TestOwnerImage(t *testing.T) {
 	ctx := context.Background()
 	k, s, start := setup(t)
@@ -1200,17 +1200,22 @@ func TestOwnerImage(t *testing.T) {
 	m.SubType = "file_share"
 	m.Message = &slack.Msg{Files: []slack.File{
 		{ID: "F9", Name: "../../evil.png", Size: 10, URLPrivateDownload: s.url + "/private/F9.png"},
-		{ID: "F8", Name: "notes.pdf", Size: 10, URLPrivateDownload: s.url + "/private/F8.pdf"},
+		{ID: "F9", Name: "notes.PDF", Size: 10, URLPrivateDownload: s.url + "/private/F9.png"},
+		{ID: "F7", Name: "notes.exe", Size: 10, URLPrivateDownload: s.url + "/private/F7.exe"},
 	}}
 	if err := a.onMessage(ctx, m); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(a.dir, "files", "400.1-F9.png")
-	if len(k.started) != 1 || k.started[0]["inputs"].(map[string]any)["text"] != "send baha this\n[image attached: "+path+"]" {
+	pdf := filepath.Join(a.dir, "files", "400.1-F9.pdf")
+	if len(k.started) != 1 || k.started[0]["inputs"].(map[string]any)["text"] != "send baha this\n[image attached: "+path+"]\n[file attached: "+pdf+"]" {
 		t.Fatalf("started = %v", k.started)
 	}
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != "\x89PNG fake" {
 		t.Fatalf("saved image: %q %v", raw, err)
+	}
+	if err := a.upload(ctx, "U2", "", pdf); err != nil {
+		t.Fatal(err)
 	}
 	if err := a.upload(ctx, "U2", "", path); err != nil {
 		t.Fatal(err)

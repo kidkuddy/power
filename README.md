@@ -54,7 +54,7 @@ power serve [--poll 5s] [--kekkai K]        # the bot: contracts → DMs, DMs �
 power dm [--channel C] [--thread TS] "text" # DM the owner (or post to C); prints {"channel","ts"}
 power answer [--data JSON] <contract> <answer>   # answer as the owner; refuses 🔒 contracts
 power react [--channel C] <ts> <emoji>
-power upload [--channel C] [--thread TS] <file>
+power upload [--channel C] [--thread TS] <file>   # images and PDFs only
 power pin [--off] [--channel C] <ts>
 power wrap <thread ts>                      # unpin a chat thread and its status cards
 power directory                             # {"owner", "owner_im", "users": {id: name}}
